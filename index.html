@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#04120c">
+<title>Radar</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<style>
+:root { color-scheme: dark; --fg: #c9f7dd; --dim: #7fb598; --line: #1d5a3f; --hot: #ffb547; }
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; max-width: 480px; min-height: 100dvh;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  background: #04120c; color: var(--fg); font: 16px/1.4 system-ui, sans-serif;
+}
+[hidden] { display: none !important; }
+#status { margin: 0 0 12px; color: var(--dim); text-align: center; min-height: 1.4em; }
+#radar { position: relative; aspect-ratio: 1; border-radius: 50%; overflow: hidden; background: #072117; touch-action: manipulation; }
+#sweep {
+  position: absolute; inset: 0;
+  background: conic-gradient(transparent 75%, #37e08d55);
+  animation: spin 4s linear infinite;
+}
+@keyframes spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { #sweep { display: none; } }
+svg { position: absolute; inset: 0; width: 100%; height: 100%; user-select: none; -webkit-user-select: none; }
+svg circle.ring, svg line { fill: none; stroke: var(--line); stroke-width: .6; }
+svg text { fill: var(--fg); font-size: 6px; text-anchor: middle; }
+svg .far { opacity: .5; }
+.bar { display: flex; gap: 12px; margin: 16px 0; }
+button, select, input { font: inherit; min-height: 48px; border-radius: 10px; border: 1px solid var(--line); background: #0b2c1f; color: var(--fg); padding: 0 14px; }
+:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+button.main { flex: 1; background: #37e08d; border-color: #37e08d; color: #04120c; font-weight: 600; }
+button:disabled { opacity: .4; }
+ul { list-style: none; margin: 0; padding: 0; }
+li { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+li div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+li small { display: block; color: var(--dim); font-variant-numeric: tabular-nums; }
+dialog { width: min(90vw, 360px); border: 1px solid var(--line); border-radius: 14px; background: #072117; color: var(--fg); }
+dialog::backdrop { background: #000a; }
+dialog input { width: 100%; margin-top: 8px; }
+</style>
+</head>
+<body>
+<p id="status" role="status">Activez le GPS pour démarrer le radar.</p>
+
+<div id="radar">
+  <div id="sweep"></div>
+  <svg viewBox="-110 -110 220 220" role="img" aria-label="Radar des balises, détaillées dans la liste">
+    <circle class="ring" r="100"/><circle class="ring" r="66.67"/><circle class="ring" r="33.33"/>
+    <line x1="-100" x2="100"/><line y1="-100" y2="100"/>
+    <path d="M0-6 4 5 0 2-4 5Z" fill="#37e08d"/>
+    <g id="blips"></g>
+  </svg>
+</div>
+
+<div class="bar">
+  <button id="start" class="main">Activer le radar</button>
+  <button id="here" class="main" hidden disabled>Baliser ici</button>
+  <select id="range" aria-label="Portée du radar">
+    <option value="100">100 m</option>
+    <option value="500" selected>500 m</option>
+    <option value="2000">2 km</option>
+    <option value="10000">10 km</option>
+    <option value="50000">50 km</option>
+  </select>
+</div>
+
+<ul id="list"></ul>
+<p id="empty" style="color:var(--dim)">Aucune balise. Balisez votre position, ou touchez le radar pour viser un point plus loin.</p>
+
+<dialog id="dlg" aria-labelledby="dlgTitle">
+  <form method="dialog">
+    <label><span id="dlgTitle">Nom de la balise</span><input id="name" required maxlength="40" autocomplete="off"></label>
+    <div class="bar" style="margin-bottom:0">
+      <button value="ok" class="main">Enregistrer</button>
+      <button value="cancel" formnovalidate>Annuler</button>
+    </div>
+  </form>
+</dialog>
+
+<script type="module">
+import { norm, distance, bearing, destination } from './geo.js';
+
+const $ = id => document.getElementById(id);
+const CARDINALS = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
+let beacons = JSON.parse(localStorage.getItem('beacons') ?? '[]');
+let pos = null, heading = null, pending = null, queued = false;
+
+const fmt = m => m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toLocaleString('fr', { maximumFractionDigits: 1 })} km`;
+
+function save(next) {
+  try {
+    localStorage.setItem('beacons', JSON.stringify(next));
+  } catch {
+    alert("Stockage plein ou bloqué : la modification n'a pas été enregistrée.");
+    return;
+  }
+  beacons = next;
+  renderList();
+}
+
+function renderList() {
+  $('empty').hidden = beacons.length > 0;
+  $('list').replaceChildren(...beacons.map(b => {
+    const li = document.createElement('li'), info = document.createElement('div'), del = document.createElement('button');
+    info.append(b.name, document.createElement('small'));
+    del.textContent = 'Supprimer';
+    del.setAttribute('aria-label', `Supprimer ${b.name}`);
+    del.onclick = () => confirm(`Supprimer « ${b.name} » ?`) && save(beacons.filter(x => x !== b));
+    li.append(info, del);
+    return li;
+  }));
+  draw();
+}
+
+function svg(tag, attrs, text = '') {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  e.textContent = text;
+  return e;
+}
+
+function draw() {
+  queued = false;
+  const range = +$('range').value;
+  // Point du radar à r unités du centre, dans la direction absolue brg
+  const at = (brg, r) => {
+    const t = (brg - (heading ?? 0)) * Math.PI / 180;
+    return [r * Math.sin(t), -r * Math.cos(t)];
+  };
+  const [nx, ny] = at(0, 92);
+  const out = [svg('text', { x: nx, y: ny + 2, 'font-weight': 700 }, 'N')];
+  if (pos) beacons.forEach((b, i) => {
+    const d = distance(pos, b), brg = bearing(pos, b), far = d > range;
+    const [x, y] = at(brg, far ? 100 : d / range * 100);
+    const g = svg('g', { class: far ? 'far' : '' });
+    g.append(svg('circle', { cx: x, cy: y, r: 3.5, fill: '#ffb547' }));
+    if (!far) g.append(svg('text', { x, y: y - 6 }, b.name.length > 14 ? b.name.slice(0, 13) + '…' : b.name));
+    out.push(g);
+    $('list').children[i].querySelector('small').textContent = `${fmt(d)} · ${CARDINALS[Math.round(brg / 45) % 8]}`;
+  });
+  $('blips').replaceChildren(...out);
+}
+
+// La boussole émet jusqu'à 60 fois par seconde : un seul dessin par image
+function queueDraw() {
+  if (!queued) { queued = true; requestAnimationFrame(draw); }
+}
+
+function onHeading(e) {
+  // shortcut: nord magnétique et téléphone tenu à peu près à plat, à revoir si quelques degrés d'écart gênent
+  const h = e.webkitCompassHeading ?? (e.absolute && e.alpha !== null ? 360 - e.alpha : null);
+  if (h === null) return;
+  const first = heading === null;
+  heading = norm(h + (screen.orientation?.angle ?? 0));
+  if (first && pos) showStatus();
+  queueDraw();
+}
+
+function showStatus() {
+  $('status').textContent = `GPS ±${fmt(pos.acc)}${heading === null ? ' · nord en haut (pas de boussole)' : ''}`;
+}
+
+$('start').onclick = async () => {
+  $('start').hidden = true;
+  $('here').hidden = false;
+  $('status').textContent = 'Recherche du signal GPS…';
+  navigator.geolocation.watchPosition(({ coords: c }) => {
+    pos = { lat: c.latitude, lon: c.longitude, acc: c.accuracy };
+    $('here').disabled = false;
+    showStatus();
+    queueDraw();
+  }, err => {
+    if (err.code === err.PERMISSION_DENIED) {
+      $('status').textContent = "Localisation refusée : autorisez-la dans le navigateur (l'app doit être ouverte en HTTPS), puis réessayez.";
+      $('start').hidden = false;
+      $('here').hidden = true;
+    } else {
+      $('status').textContent = pos ? 'Signal GPS perdu : dernière position connue.' : 'Pas de signal GPS, nouvelle tentative…';
+    }
+  }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+  navigator.storage?.persist?.(); // limite le risque que le navigateur purge les balises
+
+  // iOS et certains Chrome n'accordent la boussole que sur demande, depuis un geste de l'utilisateur
+  const ask = window.DeviceOrientationEvent?.requestPermission;
+  if (ask && await ask.call(DeviceOrientationEvent).catch(() => 'denied') !== 'granted') return;
+  addEventListener('ondeviceorientationabsolute' in window ? 'deviceorientationabsolute' : 'deviceorientation', onHeading);
+};
+
+function askName(point) {
+  pending = { lat: point.lat, lon: point.lon };
+  $('name').value = '';
+  $('dlg').showModal();
+}
+
+$('here').onclick = () => askName(pos);
+
+$('radar').onclick = e => {
+  if (!pos) return;
+  const box = $('radar').getBoundingClientRect(), unit = box.width / 220;
+  const x = (e.clientX - box.left) / unit - 110, y = (e.clientY - box.top) / unit - 110;
+  const r = Math.hypot(x, y);
+  if (r > 100) return;
+  askName(destination(pos, Math.atan2(x, -y) * 180 / Math.PI + (heading ?? 0), r / 100 * $('range').value));
+};
+
+$('dlg').onsubmit = e => {
+  const name = $('name').value.trim();
+  if (e.submitter?.value === 'ok' && name) save([{ name, ...pending }, ...beacons]);
+};
+
+$('range').onchange = draw;
+renderList();
+navigator.serviceWorker?.register('sw.js');
+</script>
+</body>
+</html>
