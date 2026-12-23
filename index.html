@@ -74,6 +74,7 @@ dialog input { width: 100%; margin-top: 8px; }
 <dialog id="dlg" aria-labelledby="dlgTitle">
   <form method="dialog">
     <label><span id="dlgTitle">Nom de la balise</span><input id="name" required maxlength="40" autocomplete="off"></label>
+    <p id="precision" role="status" style="color:var(--dim);margin:12px 0 0"></p>
     <div class="bar" style="margin-bottom:0">
       <button value="ok" class="main">Enregistrer</button>
       <button value="cancel" formnovalidate>Annuler</button>
@@ -87,7 +88,7 @@ import { norm, distance, bearing, destination } from './geo.js';
 const $ = id => document.getElementById(id);
 const CARDINALS = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
 let beacons = JSON.parse(localStorage.getItem('beacons') ?? '[]');
-let pos = null, heading = null, pending = null, queued = false;
+let pos = null, heading = null, pending = null, measuring = 0, queued = false;
 
 const fmt = m => m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toLocaleString('fr', { maximumFractionDigits: 1 })} km`;
 
@@ -140,7 +141,8 @@ function draw() {
     g.append(svg('circle', { cx: x, cy: y, r: 3.5, fill: '#ffb547' }));
     if (!far) g.append(svg('text', { x, y: y - 6 }, b.name.length > 14 ? b.name.slice(0, 13) + '…' : b.name));
     out.push(g);
-    $('list').children[i].querySelector('small').textContent = `${fmt(d)} · ${CARDINALS[Math.round(brg / 45) % 8]}`;
+    $('list').children[i].querySelector('small').textContent = `${fmt(d)} · ${CARDINALS[Math.round(brg / 45) % 8]}`
+      + (b.acc ? ` · posée à ±${fmt(b.acc)}` : b.acc === null ? ' · visée au radar' : '');
   });
   $('blips').replaceChildren(...out);
 }
@@ -169,7 +171,11 @@ $('start').onclick = async () => {
   $('here').hidden = false;
   $('status').textContent = 'Recherche du signal GPS…';
   navigator.geolocation.watchPosition(({ coords: c }) => {
-    pos = { lat: c.latitude, lon: c.longitude, acc: c.accuracy };
+    pos = { lat: c.latitude, lon: c.longitude, acc: c.accuracy, at: Date.now() };
+    if (measuring && (pos.acc <= pending.acc || pending.stale)) {
+      pending = { lat: pos.lat, lon: pos.lon, acc: pos.acc };
+      showPrecision();
+    }
     $('here').disabled = false;
     showStatus();
     queueDraw();
@@ -190,13 +196,25 @@ $('start').onclick = async () => {
   addEventListener('ondeviceorientationabsolute' in window ? 'deviceorientationabsolute' : 'deviceorientation', onHeading);
 };
 
+function showPrecision() {
+  $('precision').textContent = `${measuring ? 'Mesure en cours, restez immobile' : 'Meilleure mesure'} : ±${fmt(pending.acc)}`;
+}
+
 function askName(point) {
-  pending = { lat: point.lat, lon: point.lon };
+  clearTimeout(measuring); // une mesure en cours écraserait le point visé
+  measuring = 0;
+  pending = point;
+  $('precision').textContent = 'Point visé au radar : position approximative.';
   $('name').value = '';
   $('dlg').showModal();
 }
 
-$('here').onclick = () => askName(pos);
+$('here').onclick = () => {
+  // Une position ancienne (signal perdu) cède la place à la première mesure fraîche, même moins précise
+  askName({ lat: pos.lat, lon: pos.lon, acc: pos.acc, stale: Date.now() - pos.at > 10000 });
+  measuring = setTimeout(() => { measuring = 0; showPrecision(); }, 10000);
+  showPrecision();
+};
 
 $('radar').onclick = e => {
   if (!pos) return;
@@ -204,12 +222,12 @@ $('radar').onclick = e => {
   const x = (e.clientX - box.left) / unit - 110, y = (e.clientY - box.top) / unit - 110;
   const r = Math.hypot(x, y);
   if (r > 100) return;
-  askName(destination(pos, Math.atan2(x, -y) * 180 / Math.PI + (heading ?? 0), r / 100 * $('range').value));
+  askName({ ...destination(pos, Math.atan2(x, -y) * 180 / Math.PI + (heading ?? 0), r / 100 * $('range').value), acc: null });
 };
 
 $('dlg').onsubmit = e => {
   const name = $('name').value.trim();
-  if (e.submitter?.value === 'ok' && name) save([{ name, ...pending }, ...beacons]);
+  if (e.submitter?.value === 'ok' && name) save([{ name, lat: pending.lat, lon: pending.lon, acc: pending.acc }, ...beacons]);
 };
 
 $('range').onchange = draw;
