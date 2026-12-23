@@ -29,6 +29,17 @@ svg { position: absolute; inset: 0; width: 100%; height: 100%; user-select: none
 svg circle.ring, svg line { fill: none; stroke: var(--line); stroke-width: .6; }
 svg text { fill: var(--fg); font-size: 6px; text-anchor: middle; }
 svg .far { opacity: .5; }
+#grid { fill: none; stroke: var(--line); stroke-width: .6; }
+#radar:not([data-mode=radar]) { border-radius: 14px; }
+#radar:not([data-mode=radar]) :is(#sweep, .ring, line), #radar:not([data-mode=grille]) #grid, #radar:not([data-mode=carte]) #tiles { display: none; }
+[data-mode=carte] :is(text, circle, #me) { stroke: #04120c; stroke-width: 1.5; paint-order: stroke; }
+#modes { display: flex; gap: 8px; margin: 0 0 12px; padding: 0; border: 0; }
+#modes label { flex: 1; display: grid; place-items: center; min-height: 48px; border: 1px solid var(--line); border-radius: 10px; }
+#modes label:has(:checked) { background: #37e08d; color: #04120c; font-weight: 600; }
+#modes label:has(:focus-visible) { outline: 2px solid var(--hot); outline-offset: 2px; }
+#modes input { position: absolute; opacity: 0; min-height: 0; }
+#caption { margin: 8px 0 0; color: var(--dim); font-size: 14px; text-align: center; }
+#caption a { color: inherit; }
 .bar { display: flex; gap: 12px; margin: 16px 0; }
 button, select, input { font: inherit; min-height: 48px; border-radius: 10px; border: 1px solid var(--line); background: #0b2c1f; color: var(--fg); padding: 0 14px; }
 :focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
@@ -46,20 +57,29 @@ dialog input { width: 100%; margin-top: 8px; }
 <body>
 <p id="status" role="status">Activez le GPS pour démarrer le radar.</p>
 
-<div id="radar">
+<fieldset id="modes" aria-label="Affichage">
+  <label><input type="radio" name="mode" value="radar">Radar</label>
+  <label><input type="radio" name="mode" value="grille">Grille</label>
+  <label><input type="radio" name="mode" value="carte">Carte</label>
+</fieldset>
+
+<div id="radar" data-mode="radar">
   <div id="sweep"></div>
-  <svg viewBox="-110 -110 220 220" role="img" aria-label="Radar des balises, détaillées dans la liste">
+  <svg viewBox="-110 -110 220 220" role="img" aria-label="Vue des balises, détaillées dans la liste">
+    <g id="tiles"></g>
+    <path id="grid" d="M-100-100V100M-80-100V100M-60-100V100M-40-100V100M-20-100V100M0-100V100M20-100V100M40-100V100M60-100V100M80-100V100M100-100V100M-100-100H100M-100-80H100M-100-60H100M-100-40H100M-100-20H100M-100 0H100M-100 20H100M-100 40H100M-100 60H100M-100 80H100M-100 100H100"/>
     <circle class="ring" r="100"/><circle class="ring" r="66.67"/><circle class="ring" r="33.33"/>
     <line x1="-100" x2="100"/><line y1="-100" y2="100"/>
-    <path d="M0-6 4 5 0 2-4 5Z" fill="#37e08d"/>
+    <path id="me" d="M0-6 4 5 0 2-4 5Z" fill="#37e08d"/>
     <g id="blips"></g>
   </svg>
 </div>
+<p id="caption"><span id="scale"></span><span id="osm" hidden> · © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a></span></p>
 
 <div class="bar">
   <button id="start" class="main">Activer le radar</button>
   <button id="here" class="main" hidden disabled>Baliser ici</button>
-  <select id="range" aria-label="Portée du radar">
+  <select id="range" aria-label="Portée de la vue">
     <option value="100">100 m</option>
     <option value="500" selected>500 m</option>
     <option value="2000">2 km</option>
@@ -69,7 +89,7 @@ dialog input { width: 100%; margin-top: 8px; }
 </div>
 
 <ul id="list"></ul>
-<p id="empty" style="color:var(--dim)">Aucune balise. Balisez votre position, ou touchez le radar pour viser un point plus loin.</p>
+<p id="empty" style="color:var(--dim)">Aucune balise. Balisez votre position, ou touchez la vue pour viser un point plus loin.</p>
 
 <dialog id="dlg" aria-labelledby="dlgTitle">
   <form method="dialog">
@@ -89,6 +109,7 @@ const $ = id => document.getElementById(id);
 const CARDINALS = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
 let beacons = JSON.parse(localStorage.getItem('beacons') ?? '[]');
 let pos = null, heading = null, pending = null, measuring = 0, queued = false;
+let mode = 'radar', tilesKey = '';
 
 const fmt = m => m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toLocaleString('fr', { maximumFractionDigits: 1 })} km`;
 
@@ -124,25 +145,63 @@ function svg(tag, attrs, text = '') {
   return e;
 }
 
+// La carte garde le nord en haut pour que ses textes restent lisibles ; les autres vues suivent la boussole
+const viewAngle = () => mode === 'carte' ? 0 : heading ?? 0;
+
+// Tuiles OpenStreetMap centrées sur la position, à l'échelle de la portée choisie
+function drawMap(range) {
+  const cos = Math.cos(pos.lat * Math.PI / 180);
+  const world = 2 * Math.PI * 6371000 * cos / range * 100; // tour de la Terre, en unités de la vue
+  const z = Math.min(19, Math.max(0, Math.ceil(Math.log2(world * $('radar').clientWidth / 220 / 256))));
+  const n = 2 ** z, size = world / n, half = 110 / size;
+  const tx = (pos.lon + 180) / 360 * n, ty = (1 - Math.asinh(Math.tan(pos.lat * Math.PI / 180)) / Math.PI) / 2 * n;
+  const x0 = Math.floor(tx - half), x1 = Math.floor(tx + half);
+  const y0 = Math.max(0, Math.floor(ty - half)), y1 = Math.min(n - 1, Math.floor(ty + half));
+  $('tiles').setAttribute('transform', `translate(${(x0 - tx) * size} ${(y0 - ty) * size}) scale(${size})`);
+  const key = [z, x0, x1, y0, y1].join();
+  if (key === tilesKey) return;
+  tilesKey = key;
+  const old = new Map([...$('tiles').children].map(t => [t.getAttribute('href'), t])), next = [];
+  for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+    const href = `https://tile.openstreetmap.org/${z}/${(x % n + n) % n}/${y}.png`;
+    const t = old.get(href) ?? svg('image', { href });
+    // Léger débord pour masquer les joints entre tuiles
+    for (const [k, v] of Object.entries({ x: x - x0, y: y - y0, width: 1.004, height: 1.004 })) t.setAttribute(k, v);
+    t.onerror = () => {
+      setTimeout(() => { tilesKey = ''; }, 10000); // nouvel essai espacé, pour ne pas marteler le serveur
+      t.remove();
+      if (mode === 'carte') $('scale').textContent = 'Carte indisponible (pas de réseau ?)';
+    };
+    t.onload = showScale;
+    next.push(t);
+  }
+  $('tiles').replaceChildren(...next);
+}
+
 function draw() {
   queued = false;
   const range = +$('range').value;
   // Point du radar à r unités du centre, dans la direction absolue brg
   const at = (brg, r) => {
-    const t = (brg - (heading ?? 0)) * Math.PI / 180;
+    const t = (brg - viewAngle()) * Math.PI / 180;
     return [r * Math.sin(t), -r * Math.cos(t)];
   };
+  if (pos && mode === 'carte') drawMap(range);
+  $('me').setAttribute('transform', `rotate(${(heading ?? 0) - viewAngle()})`);
   const [nx, ny] = at(0, 92);
   const out = [svg('text', { x: nx, y: ny + 2, 'font-weight': 700 }, 'N')];
   if (pos) beacons.forEach((b, i) => {
-    const d = distance(pos, b), brg = bearing(pos, b), far = d > range;
-    const [x, y] = at(brg, far ? 100 : d / range * 100);
+    const d = distance(pos, b), brg = bearing(pos, b);
+    let [x, y] = at(brg, d / range * 100);
+    // Le bord est un cercle pour le radar, un carré pour les autres vues
+    const edge = mode === 'radar' ? Math.hypot(x, y) : Math.max(Math.abs(x), Math.abs(y)), far = edge > 100;
+    if (far) { x *= 100 / edge; y *= 100 / edge; }
     const g = svg('g', { class: far ? 'far' : '' });
     g.append(svg('circle', { cx: x, cy: y, r: 3.5, fill: '#ffb547' }));
     if (!far) g.append(svg('text', { x, y: y - 6 }, b.name.length > 14 ? b.name.slice(0, 13) + '…' : b.name));
     out.push(g);
     $('list').children[i].querySelector('small').textContent = `${fmt(d)} · ${CARDINALS[Math.round(brg / 45) % 8]}`
-      + (b.acc ? ` · posée à ±${fmt(b.acc)}` : b.acc === null ? ' · visée au radar' : '');
+      + (b.acc ? ` · posée à ±${fmt(b.acc)}` : b.acc === null ? " · visée à l'écran" : '');
   });
   $('blips').replaceChildren(...out);
 }
@@ -204,7 +263,7 @@ function askName(point) {
   clearTimeout(measuring); // une mesure en cours écraserait le point visé
   measuring = 0;
   pending = point;
-  $('precision').textContent = 'Point visé au radar : position approximative.';
+  $('precision').textContent = "Point visé à l'écran : position approximative.";
   $('name').value = '';
   $('dlg').showModal();
 }
@@ -221,8 +280,8 @@ $('radar').onclick = e => {
   const box = $('radar').getBoundingClientRect(), unit = box.width / 220;
   const x = (e.clientX - box.left) / unit - 110, y = (e.clientY - box.top) / unit - 110;
   const r = Math.hypot(x, y);
-  if (r > 100) return;
-  askName({ ...destination(pos, Math.atan2(x, -y) * 180 / Math.PI + (heading ?? 0), r / 100 * $('range').value), acc: null });
+  if (mode === 'radar' && r > 100) return;
+  askName({ ...destination(pos, Math.atan2(x, -y) * 180 / Math.PI + viewAngle(), r / 100 * $('range').value), acc: null });
 };
 
 $('dlg').onsubmit = e => {
@@ -230,8 +289,26 @@ $('dlg').onsubmit = e => {
   if (e.submitter?.value === 'ok' && name) save([{ name, lat: pending.lat, lon: pending.lon, acc: pending.acc }, ...beacons]);
 };
 
-$('range').onchange = draw;
+function showScale() {
+  const range = +$('range').value;
+  $('scale').textContent = mode === 'grille' ? `1 carreau = ${fmt(range / 5)}` : `Bord à ${fmt(range)}`;
+}
+
+function setMode(next) {
+  mode = next;
+  $('radar').dataset.mode = mode;
+  $('osm').hidden = mode !== 'carte';
+  showScale();
+  draw();
+}
+
+$('range').onchange = () => { showScale(); draw(); };
+const radios = [...document.querySelectorAll('[name=mode]')];
+for (const r of radios) r.onchange = () => { setMode(r.value); localStorage.setItem('mode', r.value); };
+const saved = radios.find(r => r.value === localStorage.getItem('mode')) ?? radios[0];
+saved.checked = true;
 renderList();
+setMode(saved.value);
 navigator.serviceWorker?.register('sw.js');
 </script>
 </body>
