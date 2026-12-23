@@ -40,6 +40,7 @@ svg .far { opacity: .5; }
 #modes input { position: absolute; opacity: 0; min-height: 0; }
 #caption { margin: 8px 0 0; color: var(--dim); font-size: 14px; text-align: center; }
 #caption a { color: inherit; }
+#backup button { flex: 1; padding: 0 6px; }
 .bar { display: flex; gap: 12px; margin: 16px 0; }
 button, select, input { font: inherit; min-height: 48px; border-radius: 10px; border: 1px solid var(--line); background: #0b2c1f; color: var(--fg); padding: 0 14px; }
 :focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
@@ -91,6 +92,13 @@ dialog input { width: 100%; margin-top: 8px; }
 <ul id="list"></ul>
 <p id="empty" style="color:var(--dim)">Aucune balise. Balisez votre position, ou touchez la vue pour viser un point plus loin.</p>
 
+<div id="backup" class="bar" role="group" aria-label="Sauvegarde des balises">
+  <button id="export">Enregistrer</button>
+  <button id="share">Partager</button>
+  <button id="import">Importer</button>
+  <input id="file" type="file" hidden>
+</div>
+
 <dialog id="dlg" aria-labelledby="dlgTitle">
   <form method="dialog">
     <label><span id="dlgTitle">Nom de la balise</span><input id="name" required maxlength="40" autocomplete="off"></label>
@@ -118,14 +126,61 @@ function save(next) {
     localStorage.setItem('beacons', JSON.stringify(next));
   } catch {
     alert("Stockage plein ou bloqué : la modification n'a pas été enregistrée.");
-    return;
+    return false;
   }
   beacons = next;
   renderList();
+  return true;
 }
+
+function backupFile(ext, type) {
+  return new File([JSON.stringify(beacons, null, 1)], `balises-${new Date().toLocaleDateString('sv')}.${ext}`, { type });
+}
+
+$('export').onclick = () => {
+  const file = backupFile('json', 'application/json'), a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+};
+
+// En .txt : Chrome refuse de partager un .json
+$('share').onclick = () => navigator.share({ files: [backupFile('txt', 'text/plain')] })
+  .catch(e => e.name === 'AbortError' || alert('Partage impossible : utilisez « Enregistrer », puis envoyez le fichier.'));
+
+// Le fichier peut venir de quelqu'un d'autre : tout est vérifié, et une seule erreur le fait refuser en entier
+function parseBackup(text) {
+  const within = (v, max) => typeof v === 'number' && Math.abs(v) <= max;
+  return JSON.parse(text).map(({ name, lat, lon, acc }) => {
+    if (typeof name !== 'string' || !name.trim() || !within(lat, 90) || !within(lon, 180)) throw Error('balise invalide');
+    return { name: name.trim().slice(0, 40), lat, lon, acc: acc === null || acc > 0 && within(acc, 1e7) ? acc : undefined };
+  });
+}
+
+$('import').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  let found;
+  try {
+    if (file.size > 1e6) throw Error('fichier trop gros');
+    found = parseBackup(await file.text());
+  } catch {
+    alert("Ce fichier n'est pas une sauvegarde de balises valide. Rien n'a été modifié.");
+    return;
+  } finally {
+    $('file').value = ''; // permet de rechoisir le même fichier
+  }
+  const key = b => JSON.stringify([b.name, b.lat, b.lon]), known = new Set(beacons.map(key));
+  const added = found.filter(b => !known.has(key(b)) && known.add(key(b)));
+  if (save([...added, ...beacons])) alert(`Balises ajoutées : ${added.length}. Déjà présentes : ${found.length - added.length}.`);
+};
 
 function renderList() {
   $('empty').hidden = beacons.length > 0;
+  $('export').hidden = !beacons.length;
+  $('share').hidden = !beacons.length || !navigator.canShare?.({ files: [backupFile('txt', 'text/plain')] });
   $('list').replaceChildren(...beacons.map(b => {
     const li = document.createElement('li'), info = document.createElement('div'), del = document.createElement('button');
     info.append(b.name, document.createElement('small'));
