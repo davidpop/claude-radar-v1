@@ -49,6 +49,10 @@ svg .far { opacity: .5; }
 #radar #blips .target { fill: none; stroke: var(--hot); stroke-width: 1.5; }
 li button { padding: 0 10px; }
 dialog select { width: 100%; margin-top: 8px; }
+#radar[data-mode=carte] { touch-action: none; }
+#recenter { position: absolute; right: 10px; bottom: 10px; }
+#radar:not([data-mode=carte]) #recenter { display: none; }
+#sorting select { flex: 1; min-width: 0; }
 #backup button { flex: 1; padding: 0 6px; }
 .bar { display: flex; gap: 12px; margin: 16px 0; }
 button, select, input { font: inherit; min-height: 48px; border-radius: 10px; border: 1px solid var(--line); background: #0b2c1f; color: var(--fg); padding: 0 14px; }
@@ -83,6 +87,7 @@ dialog input { width: 100%; margin-top: 8px; }
     <path id="me" d="M0-6 4 5 0 2-4 5Z" fill="#37e08d"/>
     <g id="blips"></g>
   </svg>
+  <button id="recenter" hidden>Me recentrer</button>
 </div>
 <p id="caption"><span id="scale"></span><span id="osm" hidden> · © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a></span></p>
 
@@ -108,9 +113,18 @@ dialog input { width: 100%; margin-top: 8px; }
     <option value="50000">50 km</option>
   </select>
 </div>
+<button id="byCoords" style="width:100%">Ajouter par coordonnées</button>
+
+<div id="sorting" class="bar">
+  <select id="filter" aria-label="Filtrer par type"></select>
+  <select id="sort" aria-label="Trier">
+    <option value="recent">Plus récentes</option>
+    <option value="distance">Plus proches</option>
+  </select>
+</div>
 
 <ul id="list"></ul>
-<p id="empty" style="color:var(--dim)">Aucune balise. Balisez votre position, ou touchez la vue pour viser un point plus loin.</p>
+<p id="empty" style="color:var(--dim)"></p>
 
 <div id="backup" class="bar" role="group" aria-label="Sauvegarde des balises">
   <button id="export">Enregistrer</button>
@@ -121,6 +135,7 @@ dialog input { width: 100%; margin-top: 8px; }
 
 <dialog id="dlg" aria-labelledby="dlgTitle">
   <form method="dialog">
+    <label id="coordsRow" style="display:block;margin-bottom:12px">Latitude, longitude<input id="coords" required autocomplete="off" placeholder="48.8584, 2.2945"></label>
     <label><span id="dlgTitle">Nom de la balise</span><input id="name" required maxlength="40" autocomplete="off"></label>
     <label style="display:block;margin-top:12px">Type
       <select id="icon">
@@ -153,6 +168,17 @@ let beacons = JSON.parse(localStorage.getItem('beacons') ?? '[]');
 let pos = null, heading = null, pending = null, measuring = 0, queued = false;
 let mode = 'radar', tilesKey = '';
 let target = null, arrived = false, lock = null, editing = null;
+let center = null; // centre de la carte déplacée au doigt, null quand elle suit la position
+let shown = [], sortedAt = 0, drag = null;
+
+const origin = () => mode === 'carte' && center || pos;
+
+function visible() {
+  const type = $('filter').value;
+  const list = beacons.filter(b => type === '*' || (b.icon ?? '') === type);
+  if ($('sort').value === 'distance' && pos) list.sort((a, b) => distance(pos, a) - distance(pos, b));
+  return list;
+}
 
 const fmt = m => m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toLocaleString('fr', { maximumFractionDigits: 1 })} km`;
 
@@ -209,14 +235,20 @@ $('file').onchange = async () => {
   }
   const key = b => JSON.stringify([b.name, b.lat, b.lon]), known = new Set(beacons.map(key));
   const added = found.filter(b => !known.has(key(b)) && known.add(key(b)));
+  $('filter').value = '*';
   if (save([...added, ...beacons])) alert(`Balises ajoutées : ${added.length}. Déjà présentes : ${found.length - added.length}.`);
 };
 
 function renderList() {
-  $('empty').hidden = beacons.length > 0;
+  $('sorting').hidden = beacons.length < 2;
+  if (beacons.length < 2) $('filter').value = '*';
+  shown = visible();
+  $('empty').hidden = shown.length > 0;
+  $('empty').textContent = beacons.length ? 'Aucune balise de ce type.'
+    : 'Aucune balise. Balisez votre position, ou touchez la vue pour viser un point plus loin.';
   $('export').hidden = !beacons.length;
   $('share').hidden = !beacons.length || !navigator.canShare?.({ files: [backupFile('txt', 'text/plain')] });
-  $('list').replaceChildren(...beacons.map(b => {
+  $('list').replaceChildren(...shown.map(b => {
     const li = document.createElement('li'), info = document.createElement('div');
     info.append(b.icon ? `${b.icon} ${b.name}` : b.name, document.createElement('small'));
     const button = (label, onclick) => {
@@ -244,11 +276,12 @@ const viewAngle = () => mode === 'carte' ? 0 : heading ?? 0;
 
 // Tuiles OpenStreetMap centrées sur la position, à l'échelle de la portée choisie
 function drawMap(range) {
-  const cos = Math.cos(pos.lat * Math.PI / 180);
+  const { lat, lon } = origin();
+  const cos = Math.cos(lat * Math.PI / 180);
   const world = 2 * Math.PI * 6371000 * cos / range * 100; // tour de la Terre, en unités de la vue
   const z = Math.min(19, Math.max(0, Math.ceil(Math.log2(world * $('radar').clientWidth / 220 / 256))));
   const n = 2 ** z, size = world / n, half = 110 / size;
-  const tx = (pos.lon + 180) / 360 * n, ty = (1 - Math.asinh(Math.tan(pos.lat * Math.PI / 180)) / Math.PI) / 2 * n;
+  const tx = (lon + 180) / 360 * n, ty = (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * n;
   const x0 = Math.floor(tx - half), x1 = Math.floor(tx + half);
   const y0 = Math.max(0, Math.floor(ty - half)), y1 = Math.min(n - 1, Math.floor(ty + half));
   $('tiles').setAttribute('transform', `translate(${(x0 - tx) * size} ${(y0 - ty) * size}) scale(${size})`);
@@ -281,12 +314,15 @@ function draw() {
     return [r * Math.sin(t), -r * Math.cos(t)];
   };
   if (pos && mode === 'carte') drawMap(range);
-  $('me').setAttribute('transform', `rotate(${(heading ?? 0) - viewAngle()})`);
+  const from = origin(), [mx, my] = pos ? at(bearing(from, pos), distance(from, pos) / range * 100) : [0, 0];
+  $('me').setAttribute('transform', `translate(${mx} ${my}) rotate(${(heading ?? 0) - viewAngle()})`);
+  $('recenter').hidden = !center;
   const [nx, ny] = at(0, 92);
   const out = [svg('text', { x: nx, y: ny + 2, 'font-weight': 700 }, 'N')];
-  if (pos) beacons.forEach((b, i) => {
-    const d = distance(pos, b), brg = bearing(pos, b);
-    let [x, y] = at(brg, d / range * 100);
+  // La balise suivie reste visible même si le filtre l'exclut
+  const drawn = target && !shown.includes(target) ? [...shown, target] : shown;
+  if (pos) drawn.forEach((b, i) => {
+    let [x, y] = at(bearing(from, b), distance(from, b) / range * 100);
     // Le bord est un cercle pour le radar, un carré pour les autres vues
     const edge = mode === 'radar' ? Math.hypot(x, y) : Math.max(Math.abs(x), Math.abs(y)), far = edge > 100;
     if (far) { x *= 100 / edge; y *= 100 / edge; }
@@ -295,7 +331,7 @@ function draw() {
     if (b === target) g.append(svg('circle', { cx: x, cy: y, r: 8, class: 'target' }));
     if (!far) g.append(svg('text', { x, y: y - 10 }, b.name.length > 14 ? b.name.slice(0, 13) + '…' : b.name));
     out.push(g);
-    $('list').children[i].querySelector('small').textContent = `${fmt(d)} · ${CARDINALS[Math.round(brg / 45) % 8]}`
+    if (i < shown.length) $('list').children[i].querySelector('small').textContent = `${fmt(distance(pos, b))} · ${CARDINALS[Math.round(bearing(pos, b) / 45) % 8]}`
       + (b.acc ? ` · posée à ±${fmt(b.acc)}` : b.acc === null ? " · visée à l'écran" : '');
   });
   $('blips').replaceChildren(...out);
@@ -327,6 +363,7 @@ function drawGuide() {
 function guide(b) {
   target = b;
   arrived = false;
+  center = null;
   $('arrival').textContent = '';
   $('guide').hidden = !b;
   draw();
@@ -373,6 +410,11 @@ $('start').onclick = async () => {
     }
     $('here').disabled = false;
     showStatus();
+    // Toutes les 5 s au plus : le GPS oscille, la liste ne doit pas sauter sous le doigt
+    if (Date.now() - sortedAt > 5000) {
+      sortedAt = Date.now();
+      if (visible().some((b, i) => b !== shown[i])) renderList();
+    }
     queueDraw();
   }, err => {
     if (err.code === err.PERMISSION_DENIED) {
@@ -395,14 +437,37 @@ function showPrecision() {
   $('precision').textContent = `${measuring ? 'Mesure en cours, restez immobile' : 'Meilleure mesure'} : ±${fmt(pending.acc)}`;
 }
 
+// Accepte 48.8584, 2.2945 · 48,8584 2,2945 · 48°51'30.2"N 2°17'40.2"E ; null si ce n'est pas lisible
+function parseCoords(text) {
+  const num = t => Number((t ?? '0').replace(',', '.'));
+  let lat, lon;
+  const dms = [...text.matchAll(/(\d+(?:[.,]\d+)?)\s*°\s*(?:(\d+(?:[.,]\d+)?)\s*['′’]\s*)?(?:(\d+(?:[.,]\d+)?)\s*["″”]\s*)?([NSEWO])/gi)];
+  if (dms.length === 2 && /[NS]/i.test(dms[0][4]) && /[EWO]/i.test(dms[1][4])) {
+    [lat, lon] = dms.map(([, d, m, sec, side]) => (num(d) + num(m) / 60 + num(sec) / 3600) * (/[SWO]/i.test(side) ? -1 : 1));
+  } else {
+    const m = text.trim().match(/^\(?(-?\d{1,3}(?:[.,]\d+)?)(?:\s*[,;]\s*|\s+)(-?\d{1,3}(?:[.,]\d+)?)\)?$/);
+    // « 48,85 » est une latitude seule, pas le point 48 ; 85
+    if (!m || !/[.,]/.test(m[1] + m[2])) return null;
+    [lat, lon] = [num(m[1]), num(m[2])];
+  }
+  return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
+}
+
+const checkCoords = () => $('coords').setCustomValidity(parseCoords($('coords').value) ? '' : 'Coordonnées non reconnues. Exemple : 48.8584, 2.2945');
+$('coords').oninput = checkCoords;
+$('byCoords').onclick = () => openDialog('', '', null, true);
+
 // edited : balise à modifier, ou null pour une création
-function openDialog(name, icon, edited) {
+function openDialog(name, icon, edited, typed = false) {
   clearTimeout(measuring); // une mesure en cours écraserait le point visé
   measuring = 0;
   editing = edited;
   $('name').value = name;
   $('icon').value = icon ?? '';
   $('delete').hidden = !edited;
+  $('coordsRow').hidden = $('coords').disabled = !typed; // désactivé, le champ ne bloque pas la validation
+  $('coords').value = '';
+  checkCoords();
   $('precision').textContent = '';
   $('dlg').showModal();
 }
@@ -420,13 +485,29 @@ $('here').onclick = () => {
   showPrecision();
 };
 
+$('radar').onpointerdown = e => {
+  drag = pos && mode === 'carte' && e.isPrimary && e.target !== $('recenter') ? { x: e.clientX, y: e.clientY, moved: false } : null;
+  if (drag) $('radar').setPointerCapture(e.pointerId);
+};
+$('radar').onpointermove = e => {
+  if (!drag || !e.isPrimary || !e.buttons) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y, px = Math.hypot(dx, dy);
+  if (!drag.moved && px < 8) return; // simple toucher un peu tremblé
+  const meters = px / $('radar').clientWidth * 220 / 100 * $('range').value;
+  const next = destination(origin(), Math.atan2(-dx, dy) * 180 / Math.PI, meters);
+  if (Math.abs(next.lat) < 85) center = next; // au-delà, OpenStreetMap n'a plus de tuiles
+  drag = { x: e.clientX, y: e.clientY, moved: true };
+  queueDraw();
+};
+$('recenter').onclick = () => { center = null; draw(); };
+
 $('radar').onclick = e => {
-  if (!pos) return;
+  if (!pos || drag?.moved || e.target === $('recenter')) return;
   const box = $('radar').getBoundingClientRect(), unit = box.width / 220;
   const x = (e.clientX - box.left) / unit - 110, y = (e.clientY - box.top) / unit - 110;
   const r = Math.hypot(x, y);
   if (mode === 'radar' && r > 100) return;
-  askName({ ...destination(pos, Math.atan2(x, -y) * 180 / Math.PI + viewAngle(), r / 100 * $('range').value), acc: null });
+  askName({ ...destination(origin(), Math.atan2(x, -y) * 180 / Math.PI + viewAngle(), r / 100 * $('range').value), acc: null });
 };
 
 $('dlg').onsubmit = e => {
@@ -434,7 +515,9 @@ $('dlg').onsubmit = e => {
   if (e.submitter?.value !== 'ok' || !name) return;
   const icon = $('icon').value;
   if (!editing) {
-    save([{ name, icon, lat: pending.lat, lon: pending.lon, acc: pending.acc }, ...beacons]);
+    const { lat, lon, acc } = $('coords').disabled ? pending : parseCoords($('coords').value);
+    if ($('filter').value !== icon) $('filter').value = '*'; // sinon la nouvelle balise serait masquée
+    save([{ name, icon, lat, lon, acc }, ...beacons]);
     return;
   }
   const changed = { ...editing, name, icon }, followed = target === editing;
@@ -461,6 +544,8 @@ $('delete').onclick = () => {
 };
 
 $('range').onchange = () => { showScale(); draw(); };
+$('filter').append(new Option('Tous les types', '*'), ...[...$('icon').options].map(o => new Option(o.text, o.value)));
+$('filter').onchange = $('sort').onchange = renderList;
 const radios = [...document.querySelectorAll('[name=mode]')];
 for (const r of radios) r.onchange = () => { setMode(r.value); localStorage.setItem('mode', r.value); };
 const saved = radios.find(r => r.value === localStorage.getItem('mode')) ?? radios[0];
