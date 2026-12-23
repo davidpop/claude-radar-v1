@@ -40,6 +40,15 @@ svg .far { opacity: .5; }
 #modes input { position: absolute; opacity: 0; min-height: 0; }
 #caption { margin: 8px 0 0; color: var(--dim); font-size: 14px; text-align: center; }
 #caption a { color: inherit; }
+#guide { display: flex; align-items: center; gap: 14px; margin: 16px 0 0; padding: 12px; border: 1px solid var(--hot); border-radius: 14px; }
+#guide svg { position: static; flex: none; width: 88px; height: 88px; }
+#guide div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#guideDist { display: block; font-size: 32px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+#arrival { color: var(--hot); font-weight: 600; }
+#radar #blips .icon { font-size: 12px; stroke: none; }
+#radar #blips .target { fill: none; stroke: var(--hot); stroke-width: 1.5; }
+li button { padding: 0 10px; }
+dialog select { width: 100%; margin-top: 8px; }
 #backup button { flex: 1; padding: 0 6px; }
 .bar { display: flex; gap: 12px; margin: 16px 0; }
 button, select, input { font: inherit; min-height: 48px; border-radius: 10px; border: 1px solid var(--line); background: #0b2c1f; color: var(--fg); padding: 0 14px; }
@@ -77,6 +86,17 @@ dialog input { width: 100%; margin-top: 8px; }
 </div>
 <p id="caption"><span id="scale"></span><span id="osm" hidden> · © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">contributeurs OpenStreetMap</a></span></p>
 
+<section id="guide" aria-label="Guidage" hidden>
+  <svg viewBox="-50 -50 100 100" aria-hidden="true"><path id="guideArrow" d="M0-44 32 38 0 20-32 38Z" fill="#ffb547"/></svg>
+  <div>
+    <span id="guideName"></span>
+    <strong id="guideDist"></strong>
+    <small id="guideDir"></small>
+    <span id="arrival" role="status"></span>
+  </div>
+  <button id="guideStop">Arrêter</button>
+</section>
+
 <div class="bar">
   <button id="start" class="main">Activer le radar</button>
   <button id="here" class="main" hidden disabled>Baliser ici</button>
@@ -102,11 +122,25 @@ dialog input { width: 100%; margin-top: 8px; }
 <dialog id="dlg" aria-labelledby="dlgTitle">
   <form method="dialog">
     <label><span id="dlgTitle">Nom de la balise</span><input id="name" required maxlength="40" autocomplete="off"></label>
+    <label style="display:block;margin-top:12px">Type
+      <select id="icon">
+        <option value="">Lieu (point orange)</option>
+        <option value="🚗">🚗 Véhicule</option>
+        <option value="🏠">🏠 Maison</option>
+        <option value="🍴">🍴 Restaurant</option>
+        <option value="🛒">🛒 Commerce</option>
+        <option value="🌲">🌲 Nature</option>
+        <option value="📷">📷 Point de vue</option>
+        <option value="⭐">⭐ Favori</option>
+        <option value="❗">❗ Danger</option>
+      </select>
+    </label>
     <p id="precision" role="status" style="color:var(--dim);margin:12px 0 0"></p>
     <div class="bar" style="margin-bottom:0">
       <button value="ok" class="main">Enregistrer</button>
       <button value="cancel" formnovalidate>Annuler</button>
     </div>
+    <button id="delete" type="button" style="width:100%;margin-top:12px">Supprimer la balise</button>
   </form>
 </dialog>
 
@@ -118,6 +152,7 @@ const CARDINALS = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
 let beacons = JSON.parse(localStorage.getItem('beacons') ?? '[]');
 let pos = null, heading = null, pending = null, measuring = 0, queued = false;
 let mode = 'radar', tilesKey = '';
+let target = null, arrived = false, lock = null, editing = null;
 
 const fmt = m => m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toLocaleString('fr', { maximumFractionDigits: 1 })} km`;
 
@@ -152,9 +187,9 @@ $('share').onclick = () => navigator.share({ files: [backupFile('txt', 'text/pla
 // Le fichier peut venir de quelqu'un d'autre : tout est vérifié, et une seule erreur le fait refuser en entier
 function parseBackup(text) {
   const within = (v, max) => typeof v === 'number' && Math.abs(v) <= max;
-  return JSON.parse(text).map(({ name, lat, lon, acc }) => {
+  return JSON.parse(text).map(({ name, lat, lon, acc, icon }) => {
     if (typeof name !== 'string' || !name.trim() || !within(lat, 90) || !within(lon, 180)) throw Error('balise invalide');
-    return { name: name.trim().slice(0, 40), lat, lon, acc: acc === null || acc > 0 && within(acc, 1e7) ? acc : undefined };
+    return { name: name.trim().slice(0, 40), lat, lon, acc: acc === null || acc > 0 && within(acc, 1e7) ? acc : undefined, icon: [...$('icon').options].some(o => o.value === icon) ? icon : undefined };
   });
 }
 
@@ -182,12 +217,16 @@ function renderList() {
   $('export').hidden = !beacons.length;
   $('share').hidden = !beacons.length || !navigator.canShare?.({ files: [backupFile('txt', 'text/plain')] });
   $('list').replaceChildren(...beacons.map(b => {
-    const li = document.createElement('li'), info = document.createElement('div'), del = document.createElement('button');
-    info.append(b.name, document.createElement('small'));
-    del.textContent = 'Supprimer';
-    del.setAttribute('aria-label', `Supprimer ${b.name}`);
-    del.onclick = () => confirm(`Supprimer « ${b.name} » ?`) && save(beacons.filter(x => x !== b));
-    li.append(info, del);
+    const li = document.createElement('li'), info = document.createElement('div');
+    info.append(b.icon ? `${b.icon} ${b.name}` : b.name, document.createElement('small'));
+    const button = (label, onclick) => {
+      const e = document.createElement('button');
+      e.textContent = label;
+      e.setAttribute('aria-label', `${label} : ${b.name}`);
+      e.onclick = onclick;
+      return e;
+    };
+    li.append(info, button('Guider', () => guide(b)), button('Modifier', () => openDialog(b.name, b.icon, b)));
     return li;
   }));
   draw();
@@ -252,14 +291,56 @@ function draw() {
     const edge = mode === 'radar' ? Math.hypot(x, y) : Math.max(Math.abs(x), Math.abs(y)), far = edge > 100;
     if (far) { x *= 100 / edge; y *= 100 / edge; }
     const g = svg('g', { class: far ? 'far' : '' });
-    g.append(svg('circle', { cx: x, cy: y, r: 3.5, fill: '#ffb547' }));
-    if (!far) g.append(svg('text', { x, y: y - 6 }, b.name.length > 14 ? b.name.slice(0, 13) + '…' : b.name));
+    g.append(b.icon ? svg('text', { x, y: y + 4, class: 'icon' }, b.icon) : svg('circle', { cx: x, cy: y, r: 3.5, fill: '#ffb547' }));
+    if (b === target) g.append(svg('circle', { cx: x, cy: y, r: 8, class: 'target' }));
+    if (!far) g.append(svg('text', { x, y: y - 10 }, b.name.length > 14 ? b.name.slice(0, 13) + '…' : b.name));
     out.push(g);
     $('list').children[i].querySelector('small').textContent = `${fmt(d)} · ${CARDINALS[Math.round(brg / 45) % 8]}`
       + (b.acc ? ` · posée à ±${fmt(b.acc)}` : b.acc === null ? " · visée à l'écran" : '');
   });
   $('blips').replaceChildren(...out);
+  if (target) drawGuide();
 }
+
+function drawGuide() {
+  $('guideName').textContent = target.icon ? `${target.icon} ${target.name}` : target.name;
+  if (!pos) {
+    $('guideDist').textContent = '…';
+    $('guideDir').textContent = 'En attente du GPS';
+    return;
+  }
+  const d = distance(pos, target), brg = bearing(pos, target);
+  $('guideArrow').setAttribute('transform', `rotate(${brg - (heading ?? 0)})`);
+  $('guideDist').textContent = fmt(d);
+  $('guideDir').textContent = CARDINALS[Math.round(brg / 45) % 8] + (heading === null ? ' · flèche par rapport au nord' : '');
+  // Deux seuils : le GPS oscille, une seule limite ferait vibrer plusieurs fois
+  if (!arrived && d <= 15) {
+    arrived = true;
+    $('arrival').textContent = 'Vous y êtes !';
+    navigator.vibrate?.([200, 100, 200]);
+  } else if (arrived && d > 30) {
+    arrived = false;
+    $('arrival').textContent = '';
+  }
+}
+
+function guide(b) {
+  target = b;
+  arrived = false;
+  $('arrival').textContent = '';
+  $('guide').hidden = !b;
+  draw();
+  keepAwake();
+  if (b) $('modes').scrollIntoView();
+}
+
+// L'écran reste allumé pendant le guidage : éteint, le GPS s'arrête
+async function keepAwake() {
+  if (target && !document.hidden && (!lock || lock.released)) lock = await navigator.wakeLock?.request('screen').catch(() => null);
+  if (!target) lock?.release();
+}
+document.addEventListener('visibilitychange', keepAwake); // le système lève le verrou quand l'app passe en arrière-plan
+$('guideStop').onclick = () => guide(null);
 
 // La boussole émet jusqu'à 60 fois par seconde : un seul dessin par image
 function queueDraw() {
@@ -314,13 +395,22 @@ function showPrecision() {
   $('precision').textContent = `${measuring ? 'Mesure en cours, restez immobile' : 'Meilleure mesure'} : ±${fmt(pending.acc)}`;
 }
 
-function askName(point) {
+// edited : balise à modifier, ou null pour une création
+function openDialog(name, icon, edited) {
   clearTimeout(measuring); // une mesure en cours écraserait le point visé
   measuring = 0;
-  pending = point;
-  $('precision').textContent = "Point visé à l'écran : position approximative.";
-  $('name').value = '';
+  editing = edited;
+  $('name').value = name;
+  $('icon').value = icon ?? '';
+  $('delete').hidden = !edited;
+  $('precision').textContent = '';
   $('dlg').showModal();
+}
+
+function askName(point) {
+  pending = point;
+  openDialog('', '', null);
+  $('precision').textContent = "Point visé à l'écran : position approximative.";
 }
 
 $('here').onclick = () => {
@@ -341,7 +431,14 @@ $('radar').onclick = e => {
 
 $('dlg').onsubmit = e => {
   const name = $('name').value.trim();
-  if (e.submitter?.value === 'ok' && name) save([{ name, lat: pending.lat, lon: pending.lon, acc: pending.acc }, ...beacons]);
+  if (e.submitter?.value !== 'ok' || !name) return;
+  const icon = $('icon').value;
+  if (!editing) {
+    save([{ name, icon, lat: pending.lat, lon: pending.lon, acc: pending.acc }, ...beacons]);
+    return;
+  }
+  const changed = { ...editing, name, icon }, followed = target === editing;
+  if (save(beacons.map(b => b === editing ? changed : b)) && followed) { target = changed; draw(); }
 };
 
 function showScale() {
@@ -356,6 +453,12 @@ function setMode(next) {
   showScale();
   draw();
 }
+
+$('delete').onclick = () => {
+  if (!confirm(`Supprimer « ${editing.name} » ?`)) return;
+  if (save(beacons.filter(b => b !== editing)) && target === editing) guide(null);
+  $('dlg').close();
+};
 
 $('range').onchange = () => { showScale(); draw(); };
 const radios = [...document.querySelectorAll('[name=mode]')];
